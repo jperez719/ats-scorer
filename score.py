@@ -4,24 +4,40 @@ from pathlib import Path
 import anthropic
 from dotenv import load_dotenv
 from pydantic import ValidationError
+from anthropic import transform_schema
 
-from models import ScoreResult
+from models import Assessment, ScoreResult
 from parse import extract_text
 
 load_dotenv()  # reads ANTHROPIC_API_KEY from .env
 client = anthropic.Anthropic()
 
 SYSTEM = """You are an experienced recruiter and ATS reviewer.
-Compare the resume to the job description.
-Give a match score from 0 to 100, the top 5 matching qualifications,
-the top 5 missing keywords or skills, and 3 specific resume edits.
+Assess the resume against the job description as a checklist.
+
+1. List every qualification. Items under required qualifications are
+   kind=required; items under nice to have are kind=nice_to_have.
+2. Mark each one, using only the resume as evidence:
+   - met: clear evidence in the resume
+   - partial: closely related experience, or listed as a skill with no evidence of use
+   - not_met: no evidence
+3. When a requirement offers alternatives ("X or Y", "or similar"),
+   it is met if the resume shows any of them, including similar tools.
+4. Put only REQUIRED items that are not met in `missing`.
+5. Soft skills and ways of working (Agile, communication, collaboration,
+   passion, fast-paced environments) are kind=nice_to_have. If the resume
+   lacks the keyword, mention it in `suggestions` instead.
+6. Mark dealbreaker=true only for hard eligibility gates (see the field
+   description). Everything else is dealbreaker=false.
+
 Only use facts present in the resume. Never invent experience.
 Report your result using the report_score tool."""
 
 TOOL = {
     "name": "report_score",
-    "description": "Report the resume match result",
-    "input_schema": ScoreResult.model_json_schema(),
+    "description": "Report the resume assessment",
+    "strict": True,
+    "input_schema": transform_schema(Assessment),
 }
 
 
@@ -47,11 +63,27 @@ def score(resume: str, job: str, retries: int = 1) -> ScoreResult:
             print(f"attempt {attempt + 1}: {last_error}")
             continue
         try:
-            return ScoreResult.model_validate(block.input)
+            return to_result(Assessment.model_validate(block.input))
         except ValidationError as e:
             last_error = e
             print(f"attempt {attempt + 1}: output failed validation:\n{e}")
     raise RuntimeError(f"No valid result after {retries + 1} attempts: {last_error}")
+
+
+POINTS = {"met": 1.0, "partial": 0.5, "not_met": 0.0}
+GATE_CAP = 69  # a failed gate means "not strong" until you resolve it
+
+
+def to_result(a: Assessment) -> ScoreResult:
+    skills = [r for r in a.requirements if r.kind == "required" and not r.dealbreaker]
+    gates = [r for r in a.requirements if r.kind == "required" and r.dealbreaker]
+    if not skills:
+        raise ValueError("model found no required qualifications")
+    points = sum(POINTS[r.status] for r in skills)
+    score = round(100 * points / len(skills))
+    if any(g.status == "not_met" for g in gates):
+        score = min(score, GATE_CAP)
+    return ScoreResult(**a.model_dump(), score=score)
 
 
 def print_report(result: ScoreResult) -> None:
