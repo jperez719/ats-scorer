@@ -1,84 +1,134 @@
+import hashlib
 import sys
 from pathlib import Path
 
 import anthropic
+from anthropic import transform_schema
 from dotenv import load_dotenv
 from pydantic import ValidationError
-from anthropic import transform_schema
 
-from models import Assessment, ScoreResult
+from models import (Assessment, JobRequirement, Judgments, RequirementCheck,
+                    RequirementList, ScoreResult)
 from parse import extract_text
 
-load_dotenv()  # reads ANTHROPIC_API_KEY from .env
+load_dotenv()
 client = anthropic.Anthropic()
+MODEL = "claude-sonnet-5"
+CACHE_DIR = Path("cache/requirements")
 
-SYSTEM = """You are an experienced recruiter and ATS reviewer.
-Assess the resume against the job description as a checklist.
+EXTRACT_SYSTEM = """You extract qualifications from a job description.
 
-1. List every qualification. Items under required qualifications are
-   kind=required; items under nice to have are kind=nice_to_have.
-2. Mark each one, using only the resume as evidence:
-   - met: clear evidence in the resume
-   - partial: closely related experience, or listed as a skill with no evidence of use
-   - not_met: no evidence
-3. When a requirement offers alternatives ("X or Y", "or similar"),
-   it is met if the resume shows any of them, including similar tools.
-4. Put only REQUIRED items that are not met in `missing`.
-5. Soft skills and ways of working (Agile, communication, collaboration,
-   passion, fast-paced environments) are kind=nice_to_have. If the resume
-   lacks the keyword, mention it in `suggestions` instead.
-6. Mark dealbreaker=true only for hard eligibility gates (see the field
+1. List every qualification, one per item, in the posting's own words.
+   Do not merge separate items or split one item into several.
+2. Items the posting presents as required, minimum or "must have" are
+   kind=required. Items presented as preferred, bonus or nice to have are
+   kind=nice_to_have.
+3. Soft skills and ways of working (Agile, communication, collaboration,
+   passion, fast-paced environments) are kind=nice_to_have.
+4. Mark dealbreaker=true only for hard eligibility gates (see the field
    description). Everything else is dealbreaker=false.
+Report the list using the report_requirements tool."""
 
+JUDGE_SYSTEM = """You are an experienced recruiter and ATS reviewer.
+Judge the resume against the numbered list of job requirements.
+Return exactly one judgment per requirement, using its number.
+
+For each requirement, first quote the strongest supporting resume text
+in `evidence`, then choose its status:
+- met: a work-experience bullet shows the candidate doing it, at the
+  level asked. Words like "strong", "deep", "expert" or "leading"
+  need evidence of that depth or ownership, not just use.
+- partial: listed only in a skills section, done at a lower level than
+  asked (took part rather than led), or a closely related skill.
+- not_met: nothing in the resume supports it.
+For years-of-experience requirements, count only roles where the work
+clearly matches; related roles make it partial.
+When a requirement offers alternatives or examples ("X or Y", "or similar",
+"such as", "e.g.", "like"), it is met if the resume shows any of them or a
+tool that serves the same purpose.
+
+Put only REQUIRED items that are not met in `missing`. If the resume lacks
+a keyword the posting uses, mention it in `suggestions`.
 Only use facts present in the resume. Never invent experience.
-Report your result using the report_score tool."""
-
-TOOL = {
-    "name": "report_score",
-    "description": "Report the resume assessment",
-    "strict": True,
-    "input_schema": transform_schema(Assessment),
-}
+Report your result using the report_judgments tool."""
 
 
-def score(resume: str, job: str, retries: int = 1) -> ScoreResult:
+def call_tool(system, user, tool_name, model_cls, check=None, retries=1):
+    """Force one tool call, validate it, and retry once if it is unusable."""
+    tool = {
+        "name": tool_name,
+        "description": f"Report the {tool_name.removeprefix('report_')}",
+        "strict": True,
+        "input_schema": transform_schema(model_cls),
+    }
     last_error = None
     for attempt in range(retries + 1):
         response = client.messages.create(
-            model="claude-sonnet-5",
-            max_tokens=8000,  # thinking counts toward this cap
-            system=SYSTEM,
-            tools=[TOOL],
-            tool_choice={"type": "tool", "name": "report_score"},
-            messages=[{
-                "role": "user",
-                "content": f"<resume>\n{resume}\n</resume>\n\n<job>\n{job}\n</job>",
-            }],
+            model=MODEL,
+            max_tokens=8000,
+            system=system,
+            tools=[tool],
+            tool_choice={"type": "tool", "name": tool_name},
+            messages=[{"role": "user", "content": user}],
         )
-        print("tokens in/out:", response.usage.input_tokens, response.usage.output_tokens)
-
+        print(f"{tool_name} tokens in/out:",
+              response.usage.input_tokens, response.usage.output_tokens)
         block = next((b for b in response.content if b.type == "tool_use"), None)
         if block is None:
             last_error = f"no tool_use block (stop_reason={response.stop_reason})"
-            print(f"attempt {attempt + 1}: {last_error}")
-            continue
-        try:
-            return to_result(Assessment.model_validate(block.input))
-        except ValidationError as e:
-            last_error = e
-            print(f"attempt {attempt + 1}: output failed validation:\n{e}")
+        else:
+            try:
+                result = model_cls.model_validate(block.input)
+                last_error = check(result) if check else None
+                if last_error is None:
+                    return result
+            except ValidationError as e:
+                last_error = e
+        print(f"attempt {attempt + 1}: {last_error}")
     raise RuntimeError(f"No valid result after {retries + 1} attempts: {last_error}")
 
 
+def extract_requirements(job: str) -> list[JobRequirement]:
+    """Step 1: runs once per job posting, then is read from the cache."""
+    key = hashlib.sha256((EXTRACT_SYSTEM + job).encode()).hexdigest()[:16]
+    path = CACHE_DIR / f"{key}.json"
+    if path.exists():
+        return RequirementList.model_validate_json(path.read_text()).requirements
+
+    def check(r: RequirementList):
+        if not any(q.kind == "required" and not q.dealbreaker for q in r.requirements):
+            return "no required qualifications found"
+
+    result = call_tool(EXTRACT_SYSTEM, f"<job>\n{job}\n</job>",
+                       "report_requirements", RequirementList, check)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(result.model_dump_json(indent=2))
+    return result.requirements
+
+
+def judge(resume: str, reqs: list[JobRequirement]) -> Judgments:
+    """Step 2: runs for every resume, always against the same list."""
+    numbered = "\n".join(f"{i}. [{q.kind}] {q.requirement}"
+                         for i, q in enumerate(reqs, 1))
+
+    def check(r: Judgments):
+        got = sorted(j.number for j in r.judgments)
+        if got != list(range(1, len(reqs) + 1)):
+            return f"expected judgments 1-{len(reqs)}, got {got}"
+
+    return call_tool(
+        JUDGE_SYSTEM,
+        f"<resume>\n{resume}\n</resume>\n\n<requirements>\n{numbered}\n</requirements>",
+        "report_judgments", Judgments, check)
+
+
 POINTS = {"met": 1.0, "partial": 0.5, "not_met": 0.0}
-GATE_CAP = 69  # a failed gate means "not strong" until you resolve it
+GATE_CAP = 69
 
 
 def to_result(a: Assessment) -> ScoreResult:
     skills = [r for r in a.requirements if r.kind == "required" and not r.dealbreaker]
     gates = [r for r in a.requirements if r.kind == "required" and r.dealbreaker]
-    if not skills:
-        raise ValueError("model found no required qualifications")
     points = sum(POINTS[r.status] for r in skills)
     score = round(100 * points / len(skills))
     if any(g.status == "not_met" for g in gates):
@@ -86,15 +136,25 @@ def to_result(a: Assessment) -> ScoreResult:
     return ScoreResult(**a.model_dump(), score=score)
 
 
+def score(resume: str, job: str) -> ScoreResult:
+    reqs = extract_requirements(job)
+    judged = judge(resume, reqs)
+    by_number = {j.number: j for j in judged.judgments}
+    checks = [
+        RequirementCheck(**q.model_dump(),
+                         evidence=by_number[i].evidence, status=by_number[i].status)
+        for i, q in enumerate(reqs, 1)
+    ]
+    return to_result(Assessment(requirements=checks, matched=judged.matched,
+                                missing=judged.missing, suggestions=judged.suggestions,
+                                reasoning=judged.reasoning))
+
+
 def print_report(result: ScoreResult) -> None:
     print(f"\nMatch score: {result.score}/100\n")
     print(result.reasoning, "\n")
-    sections = [
-        ("Matched", result.matched),
-        ("Missing", result.missing),
-        ("Suggestions", result.suggestions),
-    ]
-    for title, items in sections:
+    for title, items in [("Matched", result.matched), ("Missing", result.missing),
+                         ("Suggestions", result.suggestions)]:
         print(f"{title}:")
         for item in items:
             print(f"  - {item}")
