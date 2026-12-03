@@ -26,7 +26,8 @@ def norm(t: str) -> str:
     return t
 
 
-def new_facts(original: str, rewrite: str, resume: str, job: str) -> list[str]:
+def new_facts(original: str, rewrite: str, resume: str, job: str,
+              use_job_words: bool = False) -> list[str]:
     """Layer 1: flag new numbers, and terms that are capitalized or come from
     the job posting but appear nowhere in the résumé."""
     problems = []
@@ -41,7 +42,7 @@ def new_facts(original: str, rewrite: str, resume: str, job: str) -> list[str]:
         if low in resume_words or low in STOPWORDS:
             continue
         has_caps = any(c.isupper() for c in (t[1:] if i == 0 else t))
-        if has_caps or low in job_words:
+        if has_caps or (use_job_words and low in job_words):
             problems.append(f"term '{t}' not in the resume")
     return sorted(set(problems))
 

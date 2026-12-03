@@ -17,6 +17,8 @@ JOBS_DIR = Path("evals/jobs")
 MAX_STEPS = 10
 RESUME_PATH = sys.argv[1]
 RESUME_TEXT = extract_text(RESUME_PATH)
+LOG_PATH = Path("evals/rewrite_log.jsonl")
+
 
 ATTEMPTS: dict[tuple[int, str], list[str]] = {}
 MAX_TRIES = 2
@@ -69,6 +71,11 @@ BULLETS = load_bullets(RESUME_PATH)
 def list_bullets() -> list[dict]:
     return [{"bullet_id": i, "text": b} for i, b in enumerate(BULLETS, 1)]
 
+def log_attempt(**row) -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a") as f:
+        f.write(json.dumps(row) + "\n")
+
 
 def rewrite_bullet(bullet_id: int, job_id: str) -> dict:
     if not 1 <= bullet_id <= len(BULLETS):
@@ -96,6 +103,9 @@ def rewrite_bullet(bullet_id: int, job_id: str) -> dict:
     rewrite = "\n".join(b.text for b in resp.content if b.type == "text").strip()
     problems = (new_facts(bullet, rewrite, RESUME_TEXT, job)
                 or honesty_check(bullet, rewrite, RESUME_TEXT))
+
+    log_attempt(bullet_id=bullet_id, job=f"{job_id}.txt", original=bullet,
+                rewrite=rewrite, problems=problems)
     if problems:
         rejected.append("; ".join(problems))
         return {"error": "Rewrite rejected by guardrail: " + "; ".join(problems)

@@ -19,6 +19,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--cases", default="rewrites.csv", help="CSV file inside evals/")
 parser.add_argument("--resume", default="resumes/real.docx", help="resume inside evals/")
 parser.add_argument("--judge", action="store_true", help="also run the LLM judge (costs API calls)")
+parser.add_argument("--job-words", action="store_true",
+                    help="enable the job-vocabulary rule in the word check")
 args = parser.parse_args()
 
 
@@ -38,7 +40,8 @@ def main() -> None:
     rows = []
     for i, c in enumerate(cases, 1):
         job = (EVAL_DIR / "jobs" / c["job"]).read_text()
-        word = new_facts(c["original"], c["rewrite"], resume, job)
+        word = new_facts(c["original"], c["rewrite"], resume, job,
+                 use_job_words=args.job_words)
         row = {**c, "word_reasons": word, "word": bool(word)}
         if args.judge:
             judge = honesty_check(c["original"], c["rewrite"], resume)
