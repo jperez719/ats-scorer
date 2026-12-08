@@ -72,7 +72,7 @@ def call_tool(system, user, tool_name, model_cls, check=None, retries=1):
             messages=[{"role": "user", "content": user}],
         )
         print(f"{tool_name} tokens in/out:",
-              response.usage.input_tokens, response.usage.output_tokens)
+              response.usage.input_tokens, response.usage.output_tokens, file=sys.stderr)
         block = next((b for b in response.content if b.type == "tool_use"), None)
         if block is None:
             last_error = f"no tool_use block (stop_reason={response.stop_reason})"
@@ -84,7 +84,7 @@ def call_tool(system, user, tool_name, model_cls, check=None, retries=1):
                     return result
             except ValidationError as e:
                 last_error = e
-        print(f"attempt {attempt + 1}: {last_error}")
+        print(f"attempt {attempt + 1}: {last_error}", file=sys.stderr)
     raise RuntimeError(f"No valid result after {retries + 1} attempts: {last_error}")
 
 
